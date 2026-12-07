@@ -4961,3 +4961,130 @@ func TestAccountUserPermissionsAccountFunctionsNotResolved(t *testing.T) {
 	require_False(t, c.perms.sub.deny.HasInterest("deny."+hash+".x"))
 	require_True(t, c.perms.sub.deny.HasInterest("deny.{{account-hash()}}.x"))
 }
+
+func TestStreamImportQueueDrainNoLostMessages(t *testing.T) {
+	conf := createConfFile(t, []byte(`
+		listen: 127.0.0.1:-1
+		accounts {
+			A { users: [{user: a, password: a}], exports: [{stream: "out.>"}] }
+			B { users: [{user: b, password: b}], imports: [{stream: {account: A, subject: "out.>"}}] }
+		}
+	`))
+	s, _ := RunServerWithConfig(conf)
+	defer s.Shutdown()
+
+	const (
+		publishers = 4
+		maxMsgs    = 50000
+		subject    = "out.x"
+		group      = "g"
+	)
+
+	var recv [publishers][maxMsgs]atomic.Int32
+	var errs atomic.Int64
+	url := s.ClientURL()
+
+	handle := func(m *nats.Msg) {
+		if len(m.Data) != 8 {
+			errs.Add(1)
+			return
+		}
+		p := int(m.Data[0])
+		n := int(m.Data[1]) | int(m.Data[2])<<8 | int(m.Data[3])<<16 | int(m.Data[4])<<24
+		if p < publishers && n < maxMsgs {
+			recv[p][n].Add(1)
+		}
+	}
+
+	var members [2]*nats.Conn
+	var subs [2]*nats.Subscription
+	for i := range members {
+		nc, err := nats.Connect(url, nats.UserInfo("b", "b"), nats.ErrorHandler(func(_ *nats.Conn, _ *nats.Subscription, _ error) {
+			errs.Add(1)
+		}))
+		require_NoError(t, err)
+		defer nc.Close()
+		members[i] = nc
+		subs[i], err = nc.QueueSubscribe(subject, group, handle)
+		require_NoError(t, err)
+		require_NoError(t, subs[i].SetPendingLimits(-1, -1))
+		require_NoError(t, nc.Flush())
+	}
+
+	stop := make(chan struct{})
+	var sent [publishers]int
+	var wg sync.WaitGroup
+	for p := 0; p < publishers; p++ {
+		nc, err := nats.Connect(url, nats.UserInfo("a", "a"))
+		require_NoError(t, err)
+		defer nc.Close()
+		wg.Add(1)
+		go func(p int, nc *nats.Conn) {
+			defer wg.Done()
+			data := make([]byte, 8)
+			data[0] = byte(p)
+			for n := 0; n < maxMsgs; n++ {
+				select {
+				case <-stop:
+					sent[p] = n
+					_ = nc.Flush()
+					return
+				default:
+				}
+				data[1], data[2], data[3], data[4] = byte(n), byte(n>>8), byte(n>>16), byte(n>>24)
+				if err := nc.Publish(subject, data); err != nil {
+					errs.Add(1)
+					sent[p] = n
+					return
+				}
+				if n%8 == 7 {
+					time.Sleep(150 * time.Microsecond)
+				}
+			}
+			sent[p] = maxMsgs
+			_ = nc.Flush()
+		}(p, nc)
+	}
+
+	for i := 0; i < 150; i++ {
+		idx := i % 2
+		closed := subs[idx].StatusChanged(nats.SubscriptionClosed)
+		require_NoError(t, subs[idx].Drain())
+		select {
+		case <-closed:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for subscription drain")
+		}
+		var err error
+		subs[idx], err = members[idx].QueueSubscribe(subject, group, handle)
+		require_NoError(t, err)
+		require_NoError(t, subs[idx].SetPendingLimits(-1, -1))
+		require_NoError(t, members[idx].Flush())
+		time.Sleep(time.Millisecond)
+	}
+
+	close(stop)
+	wg.Wait()
+	for i := range members {
+		require_NoError(t, members[i].Flush())
+	}
+
+	checkFor(t, 3*time.Second, 20*time.Millisecond, func() error {
+		lost, dupes := 0, 0
+		for p := 0; p < publishers; p++ {
+			for n := 0; n < sent[p]; n++ {
+				c := recv[p][n].Load()
+				if c == 0 {
+					lost++
+				} else if c > 1 {
+					dupes++
+				}
+			}
+		}
+		if lost > 0 || dupes > 0 {
+			return fmt.Errorf("lost=%d dupes=%d errs=%d", lost, dupes, errs.Load())
+		}
+		return nil
+	})
+	require_Equal(t, errs.Load(), int64(0))
+}

@@ -3589,6 +3589,9 @@ func (c *client) unsubscribe(acc *Account, sub *subscription, force, remove bool
 	if len(shadowSubs) > 0 {
 		isSpokeLeaf = c.isSpokeLeafNode()
 		updateRoute = !isSpokeLeaf && (c.kind == CLIENT || c.kind == SYSTEM || c.kind == LEAF || c.kind == JETSTREAM) && c.srv != nil
+		for _, nsub := range shadowSubs {
+			nsub.close()
+		}
 	}
 	sub.close()
 	c.mu.Unlock()
@@ -6508,6 +6511,9 @@ func (c *client) processSubsOnConfigReload(awcsti map[string]struct{}) {
 		c.mu.Lock()
 		oldShadows := sub.shadow
 		sub.shadow = nil
+		for _, nsub := range oldShadows {
+			nsub.close()
+		}
 		c.mu.Unlock()
 		c.addShadowSubscriptions(acc, sub)
 		for _, nsub := range oldShadows {
